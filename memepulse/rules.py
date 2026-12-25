@@ -25,7 +25,7 @@ _AIRBORNE_PHRASE_PATTERN = re.compile(
 )
 
 
-def _compact_text(text: str) -> str:
+def compact_text(text: str) -> str:
     """将文本归一化为只含中文、字母和数字的紧凑形式。
 
     Args:
@@ -47,7 +47,7 @@ def _compact_all(items: tuple[str, ...]) -> tuple[str, ...]:
     Returns:
         紧凑归一化后的词表。
     """
-    return tuple(compact for item in items if (compact := _compact_text(item)))
+    return tuple(compact for item in items if (compact := compact_text(item)))
 
 
 _COMPACT_ALIASES: tuple[tuple[str, LexiconEntry], ...] = tuple(
@@ -107,7 +107,7 @@ def _clean_novel_phrase(raw_phrase: str) -> str | None:
     """
     if "《" in raw_phrase or "》" in raw_phrase:
         return None
-    compact = _compact_text(raw_phrase)
+    compact = compact_text(raw_phrase)
     if not 2 <= len(compact) <= _MAX_NOVEL_PHRASE_LENGTH:
         return None
     cjk_count = sum(1 for char in compact if "\u4e00" <= char <= "\u9fff")
@@ -134,11 +134,11 @@ def _extract_novel_phrase(title: str, category: str) -> str | None:
     Returns:
         提取出的短词条；语境不足或命中过滤规则时返回 None。
     """
-    context_compact = _compact_text(f"{category}{title}")
+    context_compact = compact_text(f"{category}{title}")
     if not _contains_any(context_compact, _NOVEL_CONTEXT_MARKERS):
         return None
 
-    has_airborne_context = _compact_text("空耳") in context_compact
+    has_airborne_context = compact_text("空耳") in context_compact
     raw_patterns: list[re.Pattern[str]] = [_QUOTED_PHRASE_PATTERN]
     if has_airborne_context:
         raw_patterns.append(_AIRBORNE_PHRASE_PATTERN)
@@ -162,7 +162,7 @@ def _identify_post(post: Post) -> tuple[LexiconEntry | None, str | None]:
     Returns:
         二元组 ``(明确词条, 待确认短语)``；未命中时返回 ``(None, None)``。
     """
-    compact_title = _compact_text(post.title)
+    compact_title = compact_text(post.title)
     if not compact_title or _contains_any(compact_title, _REJECT_TITLE_MARKERS):
         return None, None
     # 普通新闻、营销即使包含句式也先被拒绝；明确梗只在非新闻语境出现。
@@ -194,7 +194,7 @@ def build_candidate(meme: Meme, posts: list[Post], *, confirmable: bool) -> Cand
         key=lambda post: (-post.likes, -post.views, post.bvid.strip()),
     )
     authors = {post.author_id.strip() for post in ranked_posts if post.author_id.strip()}
-    confirmed = confirmable and (
+    confirmed = bool(ranked_posts) and confirmable and (
         ranked_posts[0].likes >= _CONFIRM_MIN_LIKES
         or len(authors) >= _CONFIRM_MIN_AUTHORS
     )
@@ -214,8 +214,8 @@ def sort_candidates(candidates: list[Candidate]) -> list[Candidate]:
         candidates,
         key=lambda candidate: (
             not candidate.confirmed,
-            -candidate.posts[0].likes,
-            -candidate.posts[0].views,
+            -candidate.posts[0].likes if candidate.posts else 1,
+            -candidate.posts[0].views if candidate.posts else 1,
             candidate.meme.key,
         ),
     )

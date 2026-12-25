@@ -5,9 +5,19 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-from .models import PLATFORM, Board, Candidate, Meme, Post
+from .models import PLATFORM, Board, Candidate, Meme, Mention, Post
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS upload_cache (
+        uid TEXT NOT NULL,
+        bvid TEXT NOT NULL,
+        position INTEGER,
+        discoveries TEXT,
+        language TEXT,
+        PRIMARY KEY (uid, bvid)
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS posts (
         bvid TEXT PRIMARY KEY,
@@ -32,10 +42,25 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         observed_at TEXT NOT NULL,
         succeeded INTEGER NOT NULL CHECK (succeeded IN (0, 1)),
         raw_count INTEGER NOT NULL CHECK (raw_count >= 0),
+        source TEXT NOT NULL DEFAULT 'popular',
+        source_note TEXT NOT NULL DEFAULT '',
         error TEXT NOT NULL DEFAULT '',
         method TEXT NOT NULL DEFAULT 'rules' CHECK (method IN ('rules', 'api')),
         failure_stage TEXT NOT NULL DEFAULT '' CHECK (failure_stage IN ('', 'source', 'llm')),
         UNIQUE (platform, observed_at)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mentions (
+        run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        meme_id INTEGER NOT NULL REFERENCES memes(id),
+        candidate_position INTEGER NOT NULL,
+        bvid TEXT NOT NULL,
+        title TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        part INTEGER NOT NULL,
+        second INTEGER NOT NULL,
+        PRIMARY KEY (run_id, meme_id, bvid, part)
     )
     """,
     """
@@ -123,6 +148,10 @@ def _migrate_runs(connection: sqlite3.Connection) -> None:
         str(row[1])
         for row in connection.execute("PRAGMA table_info(runs)").fetchall()
     }
+    if "source" not in columns:
+        connection.execute("ALTER TABLE runs ADD COLUMN source TEXT NOT NULL DEFAULT 'popular'")
+    if "source_note" not in columns:
+        connection.execute("ALTER TABLE runs ADD COLUMN source_note TEXT NOT NULL DEFAULT ''")
     if "method" not in columns:
         connection.execute(
             "ALTER TABLE runs ADD COLUMN method TEXT NOT NULL DEFAULT 'rules' "
@@ -240,6 +269,9 @@ def initialize(connection: sqlite3.Connection) -> None:
     with connection:
         for statement in _SCHEMA_STATEMENTS:
             connection.execute(statement)
+        # 旧发现记录可能来自外语字幕，保留原数据，等待按指定语言重新分析。
+        if "language" not in {row[1] for row in connection.execute("PRAGMA table_info(upload_cache)")}:
+            connection.execute("ALTER TABLE upload_cache ADD COLUMN language TEXT")
         _migrate_runs(connection)
 
 
@@ -250,6 +282,9 @@ def save_success(
     candidates: list[Candidate],
     *,
     method: str = "rules",
+    source: str = "popular",
+    raw_count: int | None = None,
+    source_note: str = "",
 ) -> bool:
     """保存一次成功采集的稳定原帖、候选榜单与热度快照。
 
@@ -259,6 +294,9 @@ def save_success(
         posts: 本次扫描到的全量原始帖子。
         candidates: 本次榜单候选，按页面展示顺序排列。
         method: 实际产出榜单的筛选方式，取值为 rules 或 api。
+        source: 发现渠道，旧批次为 popular。
+        source_note: 记录本轮使用的投稿范围和缺失情况。
+        raw_count: 发现阶段的投稿数，缺省取原帖数量。
 
     Returns:
         是否为新的观测批次；同平台同观测时间重跑返回 False。
@@ -273,12 +311,13 @@ def save_success(
             """
             INSERT INTO runs (
                 platform, observed_at, succeeded, raw_count, error,
-                method, failure_stage
+                method, failure_stage, source, source_note
             )
-            VALUES (?, ?, 1, ?, '', ?, '')
+            VALUES (?, ?, 1, ?, '', ?, '', ?, ?)
             ON CONFLICT(platform, observed_at) DO NOTHING
             """,
-            (PLATFORM, observed_text, len(posts), method),
+            (PLATFORM, observed_text, len(posts) if raw_count is None else raw_count,
+             method, source, source_note),
         )
         if cursor.rowcount == 0:
             return False
@@ -309,6 +348,17 @@ def save_success(
                 candidate.meme,
                 update_metadata=update_metadata,
             )
+            # 未找到独立佐证也保留发现位置，不为讲解视频写热度快照。
+            for mention in candidate.mentions:
+                connection.execute(
+                    """
+                    INSERT INTO mentions (
+                        run_id, meme_id, candidate_position, bvid, title, owner, part, second
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (run_id, meme_id, candidate_position, mention.bvid, mention.title,
+                     mention.owner, mention.part, mention.second),
+                )
             for post_position, post in enumerate(candidate.posts):
                 connection.execute(
                     """
@@ -340,6 +390,7 @@ def save_failure(
     stage: str = "source",
     method: str = "rules",
     raw_count: int = 0,
+    source: str = "popular",
 ) -> None:
     """记录一次采集或筛选失败，不写入热度快照。
 
@@ -350,6 +401,7 @@ def save_failure(
         stage: 失败阶段，取值为 source 或 llm。
         method: 本次请求使用的筛选方式，取值为 rules 或 api。
         raw_count: 失败前已拉取的原始条数；来源失败保持 0。
+        source: 失败批次请求的发现渠道。
 
     Raises:
         ValueError: 失败阶段或筛选方式不受支持、原始条数为负数，
@@ -365,12 +417,12 @@ def save_failure(
             """
             INSERT INTO runs (
                 platform, observed_at, succeeded, raw_count, error,
-                method, failure_stage
+                method, failure_stage, source
             )
-            VALUES (?, ?, 0, ?, ?, ?, ?)
+            VALUES (?, ?, 0, ?, ?, ?, ?, ?)
             ON CONFLICT(platform, observed_at) DO NOTHING
             """,
-            (PLATFORM, observed_text, raw_count, error, method, stage),
+            (PLATFORM, observed_text, raw_count, error, method, stage, source),
         )
 
 
@@ -387,7 +439,7 @@ def load_board(connection: sqlite3.Connection) -> Board:
     """
     latest_success = connection.execute(
         """
-        SELECT id, observed_at, raw_count, method
+        SELECT id, observed_at, raw_count, method, source, source_note
         FROM runs
         WHERE platform = ? AND succeeded = 1
         ORDER BY observed_at DESC, id DESC
@@ -434,8 +486,8 @@ def load_board(connection: sqlite3.Connection) -> Board:
         method = "rules"
     rows = connection.execute(
         """
-        SELECT s.meme_id, m.key, m.name, m.explanation, s.confirmed,
-               p.bvid, p.title, p.category, p.author_id, s.views, s.likes
+        SELECT s.candidate_position, m.key, m.name, m.explanation, s.confirmed,
+               p.bvid, p.title, s.views, s.likes, p.category, p.author_id
         FROM heat_snapshots AS s
         JOIN memes AS m ON m.id = s.meme_id
         JOIN posts AS p ON p.bvid = s.bvid
@@ -445,31 +497,30 @@ def load_board(connection: sqlite3.Connection) -> Board:
         (run_id,),
     ).fetchall()
 
-    grouped: dict[int, tuple[Meme, bool, list[Post]]] = {}
+    # 用批次内的展示位置合并两类证据，避免多条讲解和用例联表后重复。
+    entries: dict[int, tuple[Meme, bool]] = {}
+    posts: dict[int, list[Post]] = {}
+    mentions: dict[int, list[Mention]] = {}
+    for row in connection.execute(
+        """
+        SELECT t.candidate_position, m.key, m.name, m.explanation,
+               t.bvid, t.title, t.owner, t.part, t.second
+        FROM mentions AS t JOIN memes AS m ON m.id = t.meme_id
+        WHERE t.run_id = ? ORDER BY t.candidate_position, t.rowid
+        """,
+        (run_id,),
+    ):
+        position = row[0]
+        entries[position] = (Meme(*row[1:4]), False)
+        mentions.setdefault(position, []).append(Mention(*row[4:]))
     for row in rows:
-        meme_id = int(row[0])
-        group = grouped.get(meme_id)
-        if group is None:
-            group = (
-                Meme(key=str(row[1]), name=str(row[2]), explanation=str(row[3])),
-                bool(row[4]),
-                [],
-            )
-            grouped[meme_id] = group
-        group[2].append(
-            Post(
-                bvid=str(row[5]),
-                title=str(row[6]),
-                views=int(row[9]),
-                likes=int(row[10]),
-                category=str(row[7]),
-                author_id=str(row[8]),
-            )
-        )
+        position = row[0]
+        entries[position] = (Meme(*row[1:4]), bool(row[4]))
+        posts.setdefault(position, []).append(Post(*row[5:]))
 
     candidates = tuple(
-        Candidate(meme=meme, posts=tuple(posts), confirmed=confirmed)
-        for meme, confirmed, posts in grouped.values()
+        Candidate(meme, tuple(posts.get(pos, ())), confirmed, tuple(mentions.get(pos, ())))
+        for pos, (meme, confirmed) in sorted(entries.items())
     )
     return Board(
         observed_at=observed_at,
@@ -478,6 +529,8 @@ def load_board(connection: sqlite3.Connection) -> Board:
         failed_at=failed_at,
         method=method,
         failure_stage=failure_stage,
+        source=str(latest_success[4]),
+        source_note=str(latest_success[5]),
     )
 
 
@@ -494,7 +547,11 @@ def known_memes(connection: sqlite3.Connection) -> tuple[Meme, ...]:
         """
         SELECT m.key, m.name, m.explanation
         FROM memes AS m
-        LEFT JOIN heat_snapshots AS s ON s.meme_id = m.id
+        LEFT JOIN (
+            SELECT meme_id, run_id FROM heat_snapshots
+            UNION
+            SELECT meme_id, run_id FROM mentions
+        ) AS s ON s.meme_id = m.id
         LEFT JOIN runs AS r ON r.id = s.run_id
         GROUP BY m.id
         ORDER BY MAX(r.observed_at) DESC, m.id DESC

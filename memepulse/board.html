@@ -507,6 +507,35 @@
       overflow-wrap: anywhere;
     }
 
+    .mention {
+      display: inline-block;
+      margin: 6px 12px 0 0;
+      font-size: 12px;
+      font-weight: 700;
+      color: #334bb4;
+      text-underline-offset: 3px;
+      overflow-wrap: anywhere;
+    }
+
+    .evidence {
+      width: 100%;
+      font-size: 12px;
+      color: var(--soft);
+      overflow-wrap: anywhere;
+    }
+
+    .evidence summary {
+      cursor: pointer;
+      padding: 5px 0;
+    }
+
+    .evidence a {
+      display: block;
+      padding: 5px 0;
+      line-height: 1.55;
+      text-underline-offset: 3px;
+    }
+
     .heat {
       display: flex;
       flex-direction: column;
@@ -958,13 +987,13 @@
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-en">MemePulse</span>
         </div>
-        <span class="source-tag">来源：B 站综合热门</span>
+        <span class="source-tag">$source_label</span>
       </div>
 
       <div class="hero">
         <div>
           <h1>现在有哪些<span class="hl">热梗</span>？</h1>
-          <p class="hero-lede">从 B 站综合热门里筛出梗和热词，每条都能点回原帖核对。</p>
+          <p class="hero-lede">$source_intro</p>
         </div>
         <svg class="mascot" viewBox="0 0 190 124" role="img" aria-label="背着闪电奔跑的黄色笑脸星星">
           <path d="M18 111 C58 118 125 115 172 92" fill="none" stroke="#24211b" stroke-width="2" stroke-linecap="round" stroke-dasharray="1 7" opacity="0.32"/>
@@ -1061,7 +1090,7 @@
       </details>
       <footer class="page-footer">
         <span>梗脉 MemePulse · 中文热梗榜</span>
-        <span>来源：B 站综合热门</span>
+        <span>$source_label</span>
       </footer>
     </section>
   </main>

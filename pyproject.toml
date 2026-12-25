@@ -3,4 +3,13 @@ name = "meme-pulse"
 version = "0.1.0"
 description = "中文热梗榜 MemePulse"
 requires-python = ">=3.11"
-dependencies = ["python-dotenv==1.2.4"]
+dependencies = [
+    "bili-video-understanding",
+    "httpx>=0.28,<1",
+    "pydantic>=2.10,<3",
+    "pypinyin>=0.53,<1",
+    "python-dotenv==1.2.4",
+]
+
+[tool.uv.sources]
+bili-video-understanding = { git = "https://github.com/Deforb/bili-video-understanding.git", rev = "1b97f0e4359e1b25c1f94adf8142ebf56f6d9491" }

@@ -13,8 +13,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from memepulse import __main__ as cli
-from memepulse import page, source, storage
+from memepulse import discovery, page, source, storage, uploads
 from memepulse.models import Board, Candidate, Meme, Post
+from tests.test_discovery import make_clip
 
 UTC = timezone.utc
 
@@ -96,6 +97,78 @@ class CollectTest(unittest.TestCase):
         ):
             code = cli.main(argv)
         return code, out.getvalue(), err.getvalue()
+
+    def test_uploaders_default_persists_mentions_and_evidence_separately(self) -> None:
+        """默认渠道只查两位 UP 主，离线恢复出处、用例和无证据的待确认项。"""
+        clips = [
+            make_clip(),
+            make_clip("左右为男是什么梗", "左右为男", "BV1K5UfzUEmA"),
+        ]
+        post = Post("BV1LvUszKEa7", "左右为男<script>", 80000, 50000, author_id="42")
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(uploads, "sync", return_value=uploads.Selection(
+                discovery.discover(clips, ()), 2, "投稿范围",
+            )) as fetch,
+            patch.object(cli.heat, "search", return_value=[post]),
+            patch.object(cli.source, "fetch_posts", side_effect=AssertionError),
+        ):
+            code, out, err = self.run_main(["collect", "--limit", "3"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("讲解投稿: 2", out)
+        self.assertEqual(fetch.call_args.args[1], {"1544008396": 3, "94510621": 3})
+        board = _file_board(self.db_path)
+        self.assertEqual((board.source, board.raw_count), ("uploaders", 2))
+        confirmed, pending = board.candidates
+        self.assertTrue(confirmed.confirmed)
+        self.assertEqual(confirmed.posts, (post,))
+        self.assertEqual(pending.posts, ())
+        self.assertEqual(pending.mentions[0].second, 12)
+        db = sqlite3.connect(self.db_path)
+        self.addCleanup(db.close)
+        for table, count in (("mentions", 2), ("heat_snapshots", 1), ("posts", 1)):
+            self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], count)
+        with (
+            patch.object(uploads, "sync", side_effect=AssertionError),
+            patch.object(cli.heat, "search", side_effect=AssertionError),
+        ):
+            self.assertEqual(self.run_main(["render"])[0], 0)
+        html = self.page_path.read_text(encoding="utf-8")
+        self.assertNotIn("综合热门", html)
+        self.assertIn("暂未找到独立用例", html)
+        self.assertIn("作者&lt;&amp;&gt;", html)
+        self.assertIn("左右为男&lt;script&gt;", html)
+        self.assertIn("BV1JVUDzjE7t/?p=2&amp;t=12", html)
+        self.assertIn("1 位作者 · 1 条用例", html)
+
+    def test_uploaders_failure_preserves_last_success_and_replay(self) -> None:
+        """搜索、审核和关键词生成失败均保留旧榜，重放时不重复请求。"""
+        at = datetime(2026, 12, 24, tzinfo=UTC)
+        plan = '{"plans":[{"number":1,"keywords":[],"variants":[]}]}'
+        posts = [Post("BV1LvUszKEa7", "毁灭大专", 80000, 50000, author_id="42")]
+        with (
+            patch.object(uploads, "sync", return_value=uploads.Selection(
+                discovery.discover([make_clip()], ()), 1, "投稿范围",
+            )) as fetch,
+            patch.object(cli.heat, "search", side_effect=[posts, source.SourceError("412"), posts]),
+            patch.object(cli.llm, "generate", side_effect=[
+                plan, plan, '{"candidates": [{"name":"新增"}]}', '{"plans":[]}',
+            ]) as generate,
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(cli.collect(self.db, observed_at=at, page_path=self.page_path), 0)
+            for minutes, stage in ((1, "source"), (2, "llm"), (3, "llm")):
+                when = at + timedelta(minutes=minutes)
+                for _ in range(2):
+                    code = cli.collect(self.db, observed_at=when, method="api", page_path=self.page_path)
+                    self.assertEqual(code, 1)
+                board = storage.load_board(self.db)
+                self.assertEqual((board.source, board.failure_stage), ("uploaders", stage))
+                self.assertEqual(board.candidates[0].posts, tuple(posts))
+            self.assertEqual(fetch.call_count, 4)
+            self.assertEqual(generate.call_count, 4)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM mentions").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM heat_snapshots").fetchone()[0], 1)
 
     def test_filter_merge_and_render(self) -> None:
         """过滤普通内容、合并别名并渲染原帖链接与互动信号。"""
@@ -271,7 +344,7 @@ class CollectTest(unittest.TestCase):
             patch.object(cli.judge, "judge_posts", judge),
             patch.object(cli.source, "fetch_posts", Mock(return_value=posts)),
         ):
-            code, out, err = self.run_main(["collect"])
+            code, out, err = self.run_main(["collect", "--source", "popular"])
         board = _file_board(self.db_path)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("筛选方式: 规则（rules，未调用模型）", out)
@@ -330,7 +403,7 @@ class CollectTest(unittest.TestCase):
             patch.object(cli.source, "fetch_posts", fetch),
             patch.object(cli.judge, "judge_posts", side_effect=judge_call),
         ):
-            code, out, err = self.run_main(["collect"])
+            code, out, err = self.run_main(["collect", "--source", "popular"])
         board = _file_board(self.db_path)
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(events, ["validate", "db", "fetch", "judge"])
@@ -413,7 +486,7 @@ class CollectTest(unittest.TestCase):
             patch.object(cli.judge, "judge_posts", judge),
             patch.object(cli.source, "fetch_posts", Mock(return_value=posts)),
         ):
-            code, out, err = self.run_main(["collect", "--judge", "rules"])
+            code, out, err = self.run_main(["collect", "--source", "popular", "--judge", "rules"])
         board = _file_board(self.db_path)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("筛选方式: 规则（rules，未调用模型）", out)
@@ -515,7 +588,7 @@ class CollectTest(unittest.TestCase):
             patch.object(cli.source, "fetch_posts", Mock(return_value=posts)),
             patch.object(cli.judge, "judge_posts", judge),
         ):
-            code, out, err = self.run_main(["collect"])
+            code, out, err = self.run_main(["collect", "--source", "popular"])
         board = _file_board(self.db_path)
         self.assertEqual((code, err), (0, ""))
         validate.assert_called_once_with()

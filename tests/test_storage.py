@@ -420,6 +420,7 @@ class StorageTestCase(unittest.TestCase):
 
         board = load_board(connection)
         self.assertEqual(board.observed_at, datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc))
+        self.assertEqual(board.source, "popular")
         self.assertEqual(board.method, "rules")
         self.assertIsNone(board.failed_at)
         self.assertEqual(board.failure_stage, "")

@@ -34,8 +34,7 @@ _FILTER_EXPLANATIONS: dict[str, tuple[str, str]] = {
     ),
     "": (
         "来源与筛选",
-        "来源是 B 站综合热门，每次最多取 120 条。成功产出榜单后，"
-        "只展示命中明确梗且有原帖佐证的候选；普通新闻、营销和仅进入热搜的事件不上榜。",
+        "成功采集后，这里会显示本轮的发现来源和热度核实方式。",
     ),
 }
 
@@ -94,6 +93,19 @@ def _render_heat(post: Post | None) -> str:
     )
 
 
+def _render_mentions(candidate: Candidate) -> str:
+    """渲染每个讲解出处的分 P 和首次命中时间，供读者复听。"""
+    links: list[str] = []
+    for mention in candidate.mentions:
+        minutes, seconds = divmod(mention.second, 60)
+        label = f"讲解 · {mention.owner} P{mention.part} {minutes:02d}:{seconds:02d}"
+        links.append(
+            f'<a class="mention" href="{escape(mention.url)}" title="{escape(mention.title)}" '
+            f'target="_blank" rel="noopener noreferrer">{escape(label)} ↗</a>'
+        )
+    return "".join(links)
+
+
 def _render_links(candidate: Candidate) -> str:
     """渲染代表原帖与其他原帖链接。
 
@@ -104,7 +116,22 @@ def _render_links(candidate: Candidate) -> str:
         指向 B 站原帖的转义 HTML 链接组。
     """
     if not candidate.posts:
+        if candidate.mentions:
+            return '<span class="post-missing">暂未找到独立用例</span>'
         return '<span class="post-missing">暂无原帖</span>'
+    if candidate.mentions:
+        primary = candidate.posts[0]
+        authors = len({post.author_id for post in candidate.posts if post.author_id})
+        links_html = "".join(
+            f'<a href="{escape(post.url)}" target="_blank" rel="noopener noreferrer">'
+            f'{escape(post.title)} ↗</a>' for post in candidate.posts
+        )
+        return (
+            f'<a class="post-link" href="{escape(primary.url)}" title="{escape(primary.title)}" '
+            'target="_blank" rel="noopener noreferrer">代表视频 ↗</a>'
+            f'<details class="evidence"><summary>{authors} 位作者 · {len(candidate.posts)} 条用例</summary>'
+            f'{links_html}</details>'
+        )
     name = escape(candidate.meme.name.strip())
     links: list[str] = []
     for index, post in enumerate(candidate.posts, start=1):
@@ -148,7 +175,7 @@ def _render_entry(candidate: Candidate, index: int, pending: bool) -> str:
         f'<div class="rank {rank_class}" aria-label="{rank_label}">'
         f'<span class="rank-num">{index:02d}</span></div>'
         f'<div class="meme"><h3 class="meme-name">'
-        f"{escape(candidate.meme.name.strip())}</h3>{note_html}</div>"
+        f"{escape(candidate.meme.name.strip())}</h3>{note_html}{_render_mentions(candidate)}</div>"
         f'<div class="heat">{_render_heat(primary)}</div>'
         f'<div class="sources">{_render_links(candidate)}</div>'
         "</li>"
@@ -224,6 +251,7 @@ def render_page(board: Board, now: datetime | None = None) -> str:
     # 未成功时 method 只是默认值，不能据此展示“规则筛选”或规则模式说明。
     method = _successful_method(board)
     failure_stage = _failure_stage(board)
+    uploaders = board.source == "uploaders"
 
     if observed is None:
         status_text = "尚未成功判断" if failure_stage == "llm" else "尚未成功采集"
@@ -245,9 +273,11 @@ def render_page(board: Board, now: datetime | None = None) -> str:
             f"{method_badge}</div>"
         )
         stale_hidden = "" if stale else " hidden"
+        count_label = "条讲解投稿" if uploaders else "条原始内容"
+        count_text = board.source_note or f"本轮扫描 {board.raw_count:,} {count_label}"
         status_meta = (
             '<div class="status-meta">'
-            f'<span class="scan-count">本轮扫描 {board.raw_count:,} 条原始内容</span>'
+            f'<span class="scan-count">{escape(count_text)}</span>'
             f'<span class="stale-badge" id="stale-badge" role="status"{stale_hidden}>'
             "数据已过期</span></div>"
         )
@@ -318,8 +348,25 @@ def render_page(board: Board, now: datetime | None = None) -> str:
         )
 
     rules_filter_title, rules_filter_copy = _FILTER_EXPLANATIONS[method]
+    source_label = "来源：B 站综合热门"
+    source_intro = "从 B 站综合热门里筛出梗和热词，每条都能点回原帖核对。"
+    if observed is None:
+        source_label = "来源：哔哩哔哩"
+        source_intro = "查看梗的用法，点开视频核对热度。"
+    elif uploaders:
+        source_label = "来源：B 站讲梗视频"
+        source_intro = "从 UP 主的讲解里找梗，看看近 30 天还有谁在用。"
+        rules_filter_title = "讲解出处与独立用例"
+        rules_filter_copy = (
+            "从讲解视频的字幕或本地转写中定位梗。每个梗只查 B 站视频搜索首页，"
+            "只统计近 30 天其他作者标题中出现的用例。讲解视频不计热度。"
+        )
+        if method == "api":
+            rules_filter_copy += "模型根据标题和分区复核用法。"
     template = Template(_TEMPLATE_PATH.read_text(encoding="utf-8"))
     return template.substitute(
+        source_label=source_label,
+        source_intro=source_intro,
         observed_at_attr=escape(observed.isoformat()) if observed else "",
         stale_after_ms=str(int(_STALE_AFTER.total_seconds() * 1000)),
         status_main=status_main,

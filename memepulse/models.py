@@ -8,7 +8,7 @@ PLATFORM = "bilibili"
 
 @dataclass(frozen=True)
 class Post:
-    """B 站热门候选原帖。"""
+    """B 站视频及本次采集时的互动数据。"""
 
     bvid: str
     title: str
@@ -37,12 +37,29 @@ class Meme:
 
 
 @dataclass(frozen=True)
+class Mention:
+    """讲解视频中提到梗的位置，独立于热度证据。"""
+
+    bvid: str
+    title: str
+    owner: str
+    part: int
+    second: int
+
+    @property
+    def url(self) -> str:
+        """返回直接跳到对应分 P 和秒数的视频地址。"""
+        return f"https://www.bilibili.com/video/{self.bvid}/?p={self.part}&t={self.second}"
+
+
+@dataclass(frozen=True)
 class Candidate:
     """一次榜单中的梗候选及其佐证原帖。"""
 
     meme: Meme
     posts: tuple[Post, ...]
     confirmed: bool
+    mentions: tuple[Mention, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,3 +72,5 @@ class Board:
     failed_at: datetime | None = None
     method: str = "rules"
     failure_stage: str = ""
+    source: str = "popular"
+    source_note: str = ""
