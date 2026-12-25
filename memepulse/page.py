@@ -20,6 +20,10 @@ _METHOD_LABELS: dict[str, str] = {
     "api": "模型筛选",
     "rules": "规则筛选",
 }
+_UPLOADER_NAMES: dict[str, str] = {
+    "1544008396": "梗百科",
+    "94510621": "梗指南",
+}
 _FILTER_EXPLANATIONS: dict[str, tuple[str, str]] = {
     "api": (
         "来源与模型判断",
@@ -98,7 +102,12 @@ def _render_mentions(candidate: Candidate) -> str:
     links: list[str] = []
     for mention in candidate.mentions:
         minutes, seconds = divmod(mention.second, 60)
-        label = f"讲解 · {mention.owner} P{mention.part} {minutes:02d}:{seconds:02d}"
+        parts = [f"讲解 · {mention.owner}"]
+        if mention.part != 1:
+            parts.append(f"P{mention.part}")
+        if mention.second:
+            parts.append(f"{minutes:02d}:{seconds:02d}")
+        label = " ".join(parts)
         links.append(
             f'<a class="mention" href="{escape(mention.url)}" title="{escape(mention.title)}" '
             f'target="_blank" rel="noopener noreferrer">{escape(label)} ↗</a>'
@@ -275,6 +284,8 @@ def render_page(board: Board, now: datetime | None = None) -> str:
         stale_hidden = "" if stale else " hidden"
         count_label = "条讲解投稿" if uploaders else "条原始内容"
         count_text = board.source_note or f"本轮扫描 {board.raw_count:,} {count_label}"
+        for uid, name in _UPLOADER_NAMES.items():
+            count_text = count_text.replace(uid, name)
         status_meta = (
             '<div class="status-meta">'
             f'<span class="scan-count">{escape(count_text)}</span>'

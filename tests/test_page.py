@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from memepulse import page
-from memepulse.models import Board, Candidate, Meme, Post
+from memepulse.models import Board, Candidate, Meme, Mention, Post
 
 UTC = timezone.utc
 _OBSERVED_AT = datetime(2026, 12, 18, 0, 0, tzinfo=UTC)
@@ -158,6 +158,45 @@ class PageRenderTest(unittest.TestCase):
         self.assertIn("模型筛选", html)
         self.assertIn("本轮暂无热梗上榜", html)
         self.assertIn("本轮没有待确认的线索", html)
+
+    def test_uploader_note_displays_names(self) -> None:
+        """投稿覆盖文案显示 UP 主名字而非 UID。"""
+        board = Board(
+            _OBSERVED_AT,
+            (),
+            40,
+            source="uploaders",
+            source_note="投稿 · 1544008396 20/20 条，94510621 20/20 条",
+        )
+
+        html = page.render_page(board, now=_OBSERVED_AT + timedelta(hours=1))
+
+        self.assertIn("投稿 · 梗百科 20/20 条，梗指南 20/20 条", html)
+        self.assertNotIn("1544008396", html)
+        self.assertNotIn("94510621", html)
+
+    def test_mention_label_omits_first_part_and_zero_time(self) -> None:
+        """讲解链接仅显示有信息量的分 P 和命中时间。"""
+        post = _candidate().posts[0]
+        candidate = Candidate(
+            meme=Meme(key="sample", name="示例梗"),
+            posts=(post,),
+            confirmed=True,
+            mentions=(
+                Mention("BV1PAGE", "示例讲解", "梗百科", 1, 0),
+                Mention("BV1PAGE", "示例讲解", "梗指南", 2, 75),
+            ),
+        )
+        board = Board(_OBSERVED_AT, (candidate,), 1, source="uploaders")
+
+        html = page.render_page(board, now=_OBSERVED_AT + timedelta(hours=1))
+
+        self.assertIn(">讲解 · 梗百科 ↗</a>", html)
+        self.assertIn(">讲解 · 梗指南 P2 01:15 ↗</a>", html)
+        self.assertNotIn(">讲解 · 梗百科 P1", html)
+        self.assertNotIn(">讲解 · 梗百科 00:00", html)
+        self.assertIn("BV1PAGE/?p=1&amp;t=0", html)
+        self.assertIn("BV1PAGE/?p=2&amp;t=75", html)
 
 
 if __name__ == "__main__":
