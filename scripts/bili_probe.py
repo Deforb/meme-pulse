@@ -95,17 +95,41 @@ async def probe_video(client: BilibiliClient, failures: list[str]) -> str:
     return bvid
 
 
-async def probe_audio(directory: Path, bvid: str, failures: list[str]) -> None:
+def cookie_args(directory: Path, cookie: str) -> list[str]:
+    """将请求头转换为仅限 B 站域名的临时 Netscape 文件。"""
+    if not cookie:
+        return []
+    if any(char in cookie for char in "\r\n\t"):
+        raise ValueError("Cookie 包含控制字符")
+    path = directory / "cookies.txt"
+    path.touch(mode=0o600, exist_ok=False)
+    with path.open("w", encoding="utf-8") as file:
+        print("# Netscape HTTP Cookie File", file=file)
+        for item in cookie.split(";"):
+            if not item.strip():
+                continue
+            name, separator, value = item.strip().partition("=")
+            if not name or not separator:
+                raise ValueError("Cookie 格式错误")
+            print(".bilibili.com", "TRUE", "/", "TRUE", "0", name, value, sep="\t", file=file)
+    return ["--cookies", str(path)]
+
+
+async def probe_audio(directory: Path, bvid: str, failures: list[str], cookie: str) -> None:
     """下载第一 P 并截取一分钟，下载不可用时单独测试合成中文。"""
     audio = directory / "sample.wav"
     origin = "合成中文"
     if bvid:
         with check("yt-dlp 音频与 FFmpeg", failures):
+            args = cookie_args(directory, cookie)
+            report("yt-dlp", "使用临时 Cookie 文件" if args else "匿名下载")
             subprocess.run([
                 sys.executable, "-m", "yt_dlp", "--no-playlist", "-f", "bestaudio/best",
+                *args,
                 "--max-filesize", "100M", "--retries", "0", "-o", "media.%(ext)s",
                 f"https://www.bilibili.com/video/{bvid}?p=1",
-            ], cwd=directory, check=True, timeout=180, capture_output=True)
+            ], cwd=directory, check=True, timeout=180, capture_output=True,
+                env={k: v for k, v in os.environ.items() if k != "BILIBILI_COOKIE"})
             subprocess.run([
                 "ffmpeg", "-v", "error", "-i", str(next(directory.glob("media.*"))),
                 "-t", "60", "-ar", "16000", "-ac", "1", str(audio),
@@ -148,7 +172,7 @@ async def main() -> int:
         posts = heat.search([query], datetime.now(timezone.utc))
         details.append(f"近期初筛 {len(posts)} 条")
     with tempfile.TemporaryDirectory() as temp:
-        await probe_audio(Path(temp), bvid, failures)
+        await probe_audio(Path(temp), bvid, failures, cookie)
     return int(bool(failures))
 
 
