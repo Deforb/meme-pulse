@@ -54,6 +54,7 @@ class PageRenderTest(unittest.TestCase):
         self.assertIn("词典外", html)
         self.assertIn("50,000", html)
         self.assertIn("2 位不同作者", html)
+        self.assertIn("30,000 次播放和 1,000 赞", html)
         self.assertIn("不跨视频累加", html)
         self.assertIn("「待确认」", html)
 

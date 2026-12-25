@@ -155,7 +155,7 @@ class RankPostsTest(unittest.TestCase):
         )
 
     def test_confirmation_requires_explicit_lexicon_and_signal(self) -> None:
-        """确认门槛：明确词典命中后，代表视频高赞或至少两位不同作者。"""
+        """明确词典命中后，单条高赞可上榜，多人传播须排除同一作者和空作者。"""
         posts = [
             _post("BV301", "你管这叫观赏鱼???", likes=50_000, author_id="a1"),
             _post("BV302", "左右为男", likes=49_999, author_id="a2"),
@@ -175,6 +175,22 @@ class RankPostsTest(unittest.TestCase):
         self.assertTrue(by_key["duidui-zhanshen"].confirmed)
         self.assertFalse(by_key["supa-saiyaren"].confirmed)
         self.assertFalse(by_key["qichu-renmen-yiwei"].confirmed)
+
+    def test_multiple_authors_require_both_signals_on_representative(self) -> None:
+        """多人传播的播放和点赞均须由同一条代表视频达标，不能跨视频拼凑。"""
+        for views, likes, expected in (
+            (30_000, 1_000, True),
+            (29_999, 1_000, False),
+            (30_000, 999, False),
+        ):
+            with self.subTest(views=views, likes=likes):
+                posts = [
+                    _post("BV311", "对对子战神 第一集", views=80_000, likes=900, author_id="a1"),
+                    _post("BV312", "对对子战神 第二集", views=views, likes=likes, author_id="a2"),
+                ]
+                candidate, = rank_posts(posts)
+                self.assertEqual(candidate.posts[0], posts[1])
+                self.assertEqual(candidate.confirmed, expected)
 
     def test_deduplicates_bvid_and_assigns_one_meme_per_video(self) -> None:
         """重复 BVID 只保留首次出现，一个视频只归入一个梗。"""

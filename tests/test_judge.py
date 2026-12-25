@@ -226,7 +226,7 @@ class JudgePostsTest(unittest.TestCase):
         self.assertTrue(candidates[0].confirmed)
 
     def test_confirmation_threshold_likes_or_distinct_authors(self) -> None:
-        """明确梗在代表视频 5 万赞或两位不同非空作者时上榜。"""
+        """模型确认语义后，仍按真实互动数据过滤多位作者使用的低热度梗。"""
         posts = [
             _post("BV601", "高赞单作者", likes=50_000, author_id="a1"),
             _post("BV602", "多作者一", likes=10_000, author_id="b1"),
@@ -235,12 +235,15 @@ class JudgePostsTest(unittest.TestCase):
             _post("BV605", "同作者二", likes=49_000, author_id="c1"),
             _post("BV606", "空作者一", likes=40_000, author_id=""),
             _post("BV607", "空作者二", likes=30_000, author_id="   "),
+            _post("BV608", "低热度一", views=564, likes=30, author_id="e1"),
+            _post("BV609", "低热度二", views=257, likes=8, author_id="e2"),
         ]
         content = _response(
             _candidate("A", [1]),
             _candidate("B", [2, 3]),
             _candidate("C", [4, 5]),
             _candidate("D", [6, 7]),
+            _candidate("E", [8, 9]),
         )
 
         with patch.object(judge.llm, "generate", return_value=content):
@@ -251,6 +254,7 @@ class JudgePostsTest(unittest.TestCase):
         self.assertTrue(by_key["llm:B"].confirmed)
         self.assertFalse(by_key["llm:C"].confirmed)
         self.assertFalse(by_key["llm:D"].confirmed)
+        self.assertFalse(by_key["llm:E"].confirmed)
 
     def test_weak_or_unclear_meme_stays_pending_even_with_high_signal(self) -> None:
         """clear_meme=false 的线索即使高赞且跨作者也只在待确认。"""

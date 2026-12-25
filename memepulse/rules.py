@@ -15,8 +15,10 @@ from .lexicon import (
 )
 from .models import Candidate, Meme, Post
 
-_CONFIRM_MIN_LIKES = 50_000
-_CONFIRM_MIN_AUTHORS = 2
+_BREAKOUT_MIN_LIKES = 50_000
+_MULTI_AUTHOR_MIN_AUTHORS = 2
+_MULTI_AUTHOR_MIN_VIEWS = 30_000
+_MULTI_AUTHOR_MIN_LIKES = 1_000
 _MAX_NOVEL_PHRASE_LENGTH = 12
 
 _QUOTED_PHRASE_PATTERN = re.compile(r'[「『“"]([^」』”"]{2,24})[」』”"]')
@@ -184,7 +186,7 @@ def build_candidate(meme: Meme, posts: list[Post], *, confirmable: bool) -> Cand
     Args:
         meme: 归一后的梗词条。
         posts: 同一梗下的原帖列表。
-        confirmable: 是否允许按热度或不同作者数确认。
+        confirmable: 是否已明确为可复用的梗，允许按热度确认。
 
     Returns:
         包含排序后原帖与确认状态的候选。
@@ -193,10 +195,16 @@ def build_candidate(meme: Meme, posts: list[Post], *, confirmable: bool) -> Cand
         posts,
         key=lambda post: (-post.likes, -post.views, post.bvid.strip()),
     )
+    if not ranked_posts or not confirmable:
+        return Candidate(meme=meme, posts=tuple(ranked_posts), confirmed=False)
+
+    # 多人使用时，播放和点赞也必须由同一条代表视频提供。
+    representative = ranked_posts[0]
     authors = {post.author_id.strip() for post in ranked_posts if post.author_id.strip()}
-    confirmed = bool(ranked_posts) and confirmable and (
-        ranked_posts[0].likes >= _CONFIRM_MIN_LIKES
-        or len(authors) >= _CONFIRM_MIN_AUTHORS
+    confirmed = representative.likes >= _BREAKOUT_MIN_LIKES or (
+        len(authors) >= _MULTI_AUTHOR_MIN_AUTHORS
+        and representative.views >= _MULTI_AUTHOR_MIN_VIEWS
+        and representative.likes >= _MULTI_AUTHOR_MIN_LIKES
     )
     return Candidate(meme=meme, posts=tuple(ranked_posts), confirmed=confirmed)
 
@@ -254,7 +262,6 @@ def rank_posts(posts: list[Post]) -> list[Candidate]:
     for key, (entry, posts_in_group) in groups.items():
         if entry is not None:
             meme = Meme(key=key, name=entry.name, explanation=entry.explanation)
-            # 确认只认明确词典命中，且代表视频点赞或不同作者数达到门槛。
             confirmable = True
         else:
             meme = Meme(key=key, name=key.removeprefix("auto:"), explanation="")
