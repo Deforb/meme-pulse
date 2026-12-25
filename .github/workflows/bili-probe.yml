@@ -1,0 +1,29 @@
+name: B 站接口与语音识别验证
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg espeak-ng
+          # 仅在运行器中切换下载地址，保留锁定的版本与哈希。
+          sed -i 's|https://pypi.tuna.tsinghua.edu.cn/packages/|https://files.pythonhosted.org/packages/|g' uv.lock
+          uv sync --frozen --python 3.12
+      - name: 逐项验证并汇总
+        env:
+          BILIBILI_COOKIE: ${{ secrets.BILIBILI_COOKIE }}
+        run: uv run --frozen python -X utf8 -u -m scripts.bili_probe
