@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 from contextlib import aclosing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,15 @@ def check(label: str, failures: list[str]) -> Iterator[list[str]]:
     except Exception as exc:
         failures.append(label)
         codes = re.findall(r"(?:HTTP|code|状态码)[ =：:]*-?\d{2,6}", str(exc))
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            codes.extend(re.findall(r"HTTP Error \d{3}|-352|-412", exc.stderr.decode(errors="replace")))
+        if isinstance(exc, source.SourceError) and str(exc).startswith("搜索页"):
+            codes.append("搜索页失败，未请求搜索 API")
+        if label.startswith("Whisper"):
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            codes.append(f"{Path(frame.filename).name}:{frame.lineno} {frame.name}")
+            if isinstance(exc, TypeError):
+                codes.append(str(exc)[:180])
         report(label, f"失败 {type(exc).__name__} {' '.join(codes)}")
         return
     report(label, "通过 " + " ".join(details))
@@ -69,16 +79,19 @@ async def probe_video(client: BilibiliClient, failures: list[str]) -> str:
         parts = await client.resolve_parts(bvid)
         part = parts[0]
         details.append(f"{len(parts)} 个分 P")
-        with check("第一 P 中文字幕", failures) as subtitle:
-            try:
-                transcript = await client.fetch_native_subtitle(part, language="zh")
-            except SubtitleUnavailable as exc:
-                if exc.reason_kind not in {"unavailable", "need_login"}:
-                    raise
-                report("字幕正文", f"未验证，{exc.reason_kind}")
-                subtitle.append("仅元数据请求")
-            else:
-                subtitle.append(f"{len(transcript.segments)} 段")
+    if "详情 " + bvid in failures:
+        report("第一 P 中文字幕", "跳过，详情失败")
+        return bvid
+    with check("第一 P 中文字幕", failures) as subtitle:
+        try:
+            transcript = await client.fetch_native_subtitle(part, language="zh")
+        except SubtitleUnavailable as exc:
+            if exc.reason_kind not in {"unavailable", "need_login"}:
+                raise
+            report("字幕正文", f"未验证，{exc.reason_kind}")
+            subtitle.append("仅元数据请求")
+        else:
+            subtitle.append(f"{len(transcript.segments)} 段")
     return bvid
 
 
@@ -104,7 +117,14 @@ async def probe_audio(directory: Path, bvid: str, failures: list[str]) -> None:
             subprocess.run(["espeak-ng", "-v", "cmn", "-w", str(audio),
                             "大家好，欢迎收看今天的节目。我们正在测试中文语音识别。"],
                            check=True, timeout=15)
-        result = await TranscriptPipeline(asr_device="cpu")._transcribe_locally(audio, "small", "zh")
+        from huggingface_hub import snapshot_download
+
+        # 显式下载，区分模型仓库访问错误和本地推理错误。
+        model = snapshot_download("Systran/faster-whisper-small", allow_patterns=[
+            "model.bin", "config.json", "tokenizer.json", "vocabulary.*", "preprocessor_config.json",
+        ])
+        print("Whisper small 模型就绪")
+        result = await TranscriptPipeline(asr_device="cpu")._transcribe_locally(audio, model, "zh")
         count = sum(len(segment.text.strip()) for segment in result.segments)
         if not count:
             raise ValueError("转写为空")
