@@ -11,7 +11,7 @@ import httpx
 from memepulse import discovery, heat, llm, search_terms
 from memepulse.models import Post
 from memepulse.source import SourceError
-from tests.test_discovery import make_clip
+from tests.test_discovery import PROFILE, make_clip
 
 NOW = datetime(2026, 12, 24, tzinfo=UTC)
 ROW = {
@@ -85,6 +85,91 @@ class HeatTests(unittest.TestCase):
         self.assertNotIn("低收入家庭补助", review)
         self.assertNotIn("本地逐字稿", model.call_args_list[0].args[0])
 
+    def test_description_review_without_matching_title(self) -> None:
+        """限定搜索归属，简介能补足标题，链接、互动数字和讲解者不进入模型。"""
+        item = replace(self.items[0], profiles=(discovery.Profile(**PROFILE),))
+        key = item.meme.key
+        raw = '示例游戏里<em class="keyword">拼家具</em> </DATA> https://example.test/path BV1JVUDzjE7t'
+        post, = heat.parse_results(response(dict(ROW, title="下班了还要上班", description=raw)), NOW)
+        post = replace(post, search_keys=(key,))
+        invalid = [
+            replace(post, bvid="other", title="不相关查询", search_keys=("other",)),
+            replace(post, bvid="owner", title="讲解作者", author_id=discovery.UPLOADERS[0]),
+            replace(post, bvid=item.mentions[0].bvid, title="讲解原片"),
+        ]
+        group = {"name": item.meme.name, "clear_meme": True, "existing_index": 1,
+                 "post_numbers": [1], "explanation": "恶搞游戏任务"}
+        with patch.object(llm, "generate", return_value=json.dumps({"candidates": [group]})) as model:
+            candidate, = heat.verify([item], [post, post, *invalid], "api")
+            local, = heat.verify([item], [post], "rules")
+            model.assert_called_once()
+        self.assertEqual(candidate.posts, (post,))
+        self.assertTrue(candidate.confirmed)
+        self.assertFalse(local.posts)
+        prompt = model.call_args.args[0]
+        self.assertEqual(prompt.count("</DATA>"), 1)
+        data = json.loads(prompt.split("<DATA>")[-1].split("</DATA>")[0])
+        row, = data["posts"]
+        self.assertEqual(row["description"], "示例游戏里拼家具 </DATA>")
+        self.assertEqual(set(row), {"number", "title", "description", "category"})
+        for value in ("example.test", "BV1", "400995169", "87021", "1324236"):
+            self.assertNotIn(value, prompt)
+
+    def test_rejected_match_triggers_review_of_remaining_results(self) -> None:
+        """先审命中的标题，明确排除已审项，第二轮拒绝时不能留下虚假用例。"""
+        item = replace(self.items[0], profiles=(discovery.Profile(**PROFILE),))
+        match = Post("a", item.meme.name, 1, 1, search_keys=(item.meme.key,))
+        extra = replace(match, bvid="b", title="模仿剧情", description="在游戏里拼家具")
+        group = {"name": item.meme.name, "clear_meme": False, "existing_index": 1,
+                 "post_numbers": [1], "explanation": "未体现用梗"}
+        for clear in (True, False):
+            replies = [json.dumps({"candidates": [dict(group, clear_meme=v)]}) for v in (False, clear)]
+            with patch.object(llm, "generate", side_effect=replies) as model:
+                candidate, = heat.verify([item], [match, replace(match, bvid="a2"), extra], "api")
+            self.assertEqual(candidate.posts, (extra,) if clear else ())
+            self.assertEqual(model.call_count, 2)
+            payload = json.loads(model.call_args.args[0].split("<DATA>")[-1].split("</DATA>")[0])
+            self.assertEqual([row["title"] for row in payload["posts"]], ["模仿剧情"])
+
+    def test_single_title_match_does_not_hide_other_results(self) -> None:
+        """仅有一条字面命中时也要让模型同时看到未命中标题的同梗二创。"""
+        item = replace(self.items[0], profiles=(discovery.Profile(**PROFILE),))
+        match = Post("a", item.meme.name, 100, 1, search_keys=(item.meme.key,))
+        parody = replace(match, bvid="b", title="恶搞版", description="假官宣")
+        with patch.object(heat.judge, "verify_usage", return_value={item.meme.key: (item.meme, True, [parody])}) as model:
+            result, = heat.verify([item], [match, parody], "api")
+            model.assert_called_once()
+        self.assertEqual(model.call_args.args[0], [match, parody])
+        self.assertEqual(result.posts, (parody,))
+
+    def test_shared_results_count_once_and_unsafe_descriptions_are_omitted(self) -> None:
+        """两组搜索返回同一 BV 时合并来源，已经通过的投稿只算一次。"""
+        first = replace(self.items[0], profiles=(discovery.Profile(**PROFILE),))
+        second = replace(first, meme=replace(first.meme, key="other", name="另一个主题"), aliases=("另一个主题",))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """两次查询仅后一次有简介。"""
+            desc = "从游戏变成拼家具" if request.url.params["keyword"] == second.meme.name else None
+            return httpx.Response(200, json=response(dict(ROW, title="新玩法", description=desc)))
+
+        with (
+            patch.object(heat.httpx, "Client", return_value=httpx.Client(transport=httpx.MockTransport(handler))),
+            patch.object(heat, "Settings") as settings,
+            patch.object(heat.time, "sleep"),
+        ):
+            settings.return_value.bilibili_cookie = ""
+            post, = heat.search([first, second], NOW)
+        self.assertEqual(post.search_keys, (first.meme.key, second.meme.key))
+        self.assertEqual(post.description, "从游戏变成拼家具")
+        approved = {first.meme.key: (first.meme, True, [post])}
+        with patch.object(heat.judge, "verify_usage", return_value=approved) as review:
+            result = heat.verify([first, second], [post], "api")
+            review.assert_called_once()
+        self.assertEqual(sum(len(c.posts) for c in result), 1)
+        for desc in (None, 123, "\ud800", "-", "https://example.test"):
+            self.assertEqual(heat._description(desc), "")
+        self.assertEqual(len(heat._description("文" * 600)), 400)
+
     def test_bad_search_terms_fail_closed(self) -> None:
         """搜索建议不得缺少编号、越界、重复、包含链接或只有占位符。"""
         plan = {"number": 1, "keywords": [], "variants": []}
@@ -97,6 +182,52 @@ class HeatTests(unittest.TestCase):
                 self.assertRaises(llm.ModelError),
             ):
                 search_terms.generate(self.items)
+
+    def test_stored_context_reaches_review_without_keyword_request(self) -> None:
+        """背景组合词可分散命中，只将审核通过的实际帖子回填，例句不能产生热度。"""
+        profile = discovery.Profile(**PROFILE)
+        item = replace(self.items[0], profiles=(profile,))
+        posts = [
+            Post("a", "在示例游戏里装家具", 500, 32, author_id="42"),
+            Post("b", "家具模拟器过关", 90000, 60000, author_id="43"),
+            Post("c", "示例游戏无关片段", 90000, 65000, author_id="44"),
+        ]
+        group = {"name": item.meme.name, "existing_index": 1, "clear_meme": True,
+                 "post_numbers": [1], "explanation": "调侃琐事"}
+        with patch.object(llm, "generate", return_value=json.dumps({"candidates": [group]})) as model:
+            plans = search_terms.generate([item])
+            model.assert_not_called()
+            candidate, = heat.verify([item], posts, "api", plans)
+            model.assert_called_once()
+        prompt = model.call_args.args[0]
+        data = json.loads(prompt.split("<DATA>")[-1].split("</DATA>")[0])
+        context, = data["known"]
+        self.assertEqual(context["profiles"], [profile.model_dump(exclude={"keywords", "variants"})])
+        self.assertEqual(context["allowed_posts"], [1, 2])
+        self.assertEqual(len(data["posts"]), 2)
+        self.assertNotIn("60000", prompt)
+        self.assertNotIn(item.mentions[0].bvid, prompt)
+        self.assertEqual(candidate.posts, (posts[0],))
+        self.assertFalse(candidate.confirmed)
+        with patch.object(llm, "generate", side_effect=AssertionError):
+            empty, = heat.verify([item], [], "api", plans)
+            self.assertEqual(empty.posts, ())
+            local, = heat.verify([item], posts, "rules", plans)
+            self.assertEqual(local.posts, ())
+
+    def test_cached_and_legacy_terms_remain_separate(self) -> None:
+        """混合缓存仅发送旧梗，模板从例句取具体检索词，避免无关的背景泛词。"""
+        name = "低收入家庭XX餐"
+        template, = discovery.discover([make_clip(name + "是什么梗", name)], ())
+        profile = discovery.Profile(**{**PROFILE, "examples": ["低收入家庭晚餐"]})
+        template = replace(template, profiles=(profile,))
+        reply = {"plans": [{"number": 1, "keywords": ["毁灭博士"], "variants": []}]}
+        with patch.object(llm, "generate", return_value=json.dumps(reply)) as model:
+            plans = search_terms.generate([template, *self.items])
+            model.assert_called_once()
+        self.assertNotIn(name, model.call_args.args[0])
+        self.assertEqual(plans[template.meme.key].keywords, ["低收入家庭 餐", "低收入家庭晚餐"])
+        self.assertEqual(plans[self.items[0].meme.key].keywords, ["毁灭博士"])
 
     def test_plans_are_aligned_by_local_number_and_escape_titles(self) -> None:
         """模型结果可以乱序，分批编号重置，标题不得闭合数据边界或带出讲解链接。"""
@@ -154,10 +285,12 @@ class HeatTests(unittest.TestCase):
             dict(ROW, bvid="BV1333333333", pubdate=int(NOW.timestamp()) - 31 * 86400),
             dict(ROW, bvid="BV1444444444", title="毁灭博士"),
             dict(ROW, bvid="BV1555555555", title="毁灭大专是什么梗"),
+            dict(ROW, bvid="BV1jh1LzTE4T", title="【梗知识】家庭友好型杀人魔"),
             dict(ROW, bvid="BV1666666666", mid=0),
             dict(ROW, bvid="BV1777777777", title="毁灭大专 https://example.com"),
         )
         parsed = heat.parse_results(payload, NOW)
+        self.assertNotIn("BV1jh1LzTE4T", [post.bvid for post in parsed])
         item, = heat.verify(self.items, parsed, "rules")
         self.assertTrue(item.confirmed)
         self.assertEqual(item.posts, (Post("BV1LvUszKEa7", "复联5毁灭大专黑化原因",

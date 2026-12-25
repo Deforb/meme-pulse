@@ -1,6 +1,6 @@
 """MemePulse 共享数据模型。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 PLATFORM = "bilibili"
@@ -16,6 +16,9 @@ class Post:
     likes: int
     category: str = ""
     author_id: str = ""
+    # 只供本轮投稿热度核验使用，不写入历史快照。
+    description: str = field(default="", compare=False)
+    search_keys: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def url(self) -> str:

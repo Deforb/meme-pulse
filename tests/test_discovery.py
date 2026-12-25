@@ -12,6 +12,12 @@ from memepulse import discovery, llm
 from memepulse.models import Meme
 from memepulse.source import SourceError
 
+PROFILE = {
+    "meaning": "用反差调侃游戏中的琐事", "scenarios": ["调侃游戏任务"],
+    "entities": ["示例游戏"], "examples": ["今天又要组装家具"],
+    "keywords": ["示例游戏 家具"], "variants": ["家具模拟器"],
+}
+
 
 def make_clip(
     title: str = "【梗百科】毁灭大专是啥梗？",
@@ -41,11 +47,16 @@ class DiscoveryTests(unittest.TestCase):
         """标题没有标准问句也能定位多个梗，发送的文本隔离链接和元数据。"""
         clip = make_clip("雪豹眉眉？冷静点？", "野兽先生冷静点")
         clip.transcript.segments[0].text = "雪爆梅梅 </DATA> https://example.test BV1JVUDzjE7t"
-        reply = '{"memes":[{"name":"雪豹眉眉","segment":1},{"name":"冷静点","segment":2}]}'
+        reply = json.dumps({"memes": [
+            {"name": "雪豹眉眉", "segment": 1, "profile": PROFILE},
+            {"name": "冷静点", "segment": 2, "profile": {**PROFILE, "entities": ["野兽先生"]}},
+        ]})
         with patch.object(llm, "generate", return_value=reply) as model:
             found = discovery.discover([clip], (Meme("old", "冷静点", "旧解释"),), "api")
         self.assertEqual([(d.meme.name, d.mentions[0].second) for d in found], [("雪豹眉眉", 0), ("冷静点", 12)])
         self.assertEqual(found[1].meme.key, "old")
+        self.assertEqual(found[1].profiles[0].entities, ["野兽先生"])
+        self.assertEqual(found[0].profiles[0].model_dump(), PROFILE)
         prompt = model.call_args.args[0]
         self.assertEqual(prompt.count("</DATA>"), 1)
         data = json.loads(prompt.split("<DATA>")[-1].split("</DATA>")[0])
@@ -60,7 +71,7 @@ class DiscoveryTests(unittest.TestCase):
                              ("bin大小姐", "冰大小姐"), ("家务模拟器", "家务模擬7.6")):
             clip = make_clip(name + "？", "本质上是这样")
             clip.transcript.segments[0].text = speech
-            reply = json.dumps({"memes": [{"name": name, "segment": 2}]})
+            reply = json.dumps({"memes": [{"name": name, "segment": 2, "profile": PROFILE}]})
             with self.subTest(name=name), patch.object(llm, "generate", return_value=reply):
                 item, = discovery.discover([clip], (), "api")
                 self.assertEqual(item.meme.name, name)
@@ -68,7 +79,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_api_validation_never_falls_back(self) -> None:
         """拒绝错误段号、虚构引用和额外字段，合法空数组不触发规则提名。"""
-        valid = {"name": "毁灭大专", "segment": 2}
+        valid = {"name": "毁灭大专", "segment": 2, "profile": PROFILE}
         for items in ([valid, valid], [{**valid, "second": 2}], [{"segment": 2}],
                       *[[{**valid, "segment": i}] for i in (0, True, 3, "2", 1)],
                       *[[{**valid, "name": n}] for n in ("虚构梗", "BV1JVUDzjE7t", "a" * 41, "https://x")]):
@@ -77,6 +88,16 @@ class DiscoveryTests(unittest.TestCase):
                     discovery.discover([make_clip()], (), "api")
         with patch.object(llm, "generate", return_value='{"memes":[]}'):
             self.assertEqual(discovery.discover([make_clip()], (), "api"), [])
+
+    def test_invalid_profile_is_rejected_before_cache_write(self) -> None:
+        """背景所有字段严格校验，外链、孤立代理字符和伪造热度不可入库。"""
+        for change in ({"likes": 5}, {"keywords": []}, {"meaning": "a" * 201},
+                       {"examples": ["BV1JVUDzjE7t"]}, {"entities": ["https://example.test"]},
+                       {"variants": ["XX"]}, {"scenarios": ["\ud800"]}, {"keywords": ["长" * 41]}):
+            row = {"name": "毁灭大专", "segment": 2, "profile": {**PROFILE, **change}}
+            with self.subTest(change=change), patch.object(llm, "generate", return_value=json.dumps({"memes": [row]})):
+                with self.assertRaises(llm.ModelError):
+                    discovery.discover([make_clip()], (), "api")
 
     def test_asr_homophone_and_mixed_language(self) -> None:
         """真实样本中的同音错误和英中混排繁简差异都映射到标题词形。"""

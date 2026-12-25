@@ -257,7 +257,8 @@ def collect(
             _print_selection(selection)
             raw_count = selection.count
             if method == "api":
-                print("正在生成搜索关键词和标题变体…", flush=True)
+                saved = sum(bool(item.profiles) for item in selection.items)
+                print(f"复用梗背景 {saved} 条，需生成检索词 {len(selection.items) - saved} 条", flush=True)
                 plans = search_terms.generate(selection.items)
             posts = heat.search(selection.items, observed_at or _utc_now(), plans)
         else:

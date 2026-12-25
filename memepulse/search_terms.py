@@ -1,4 +1,4 @@
-"""按已有梗名生成本轮搜索词和标题变体，不修改发现缓存。"""
+"""复用讲解中的检索建议，仅对缺少背景的旧记录补充搜索词。"""
 
 from __future__ import annotations
 
@@ -51,6 +51,14 @@ def _clean(plan: Terms, item: Discovery) -> Terms:
         fixed_query = " ".join(re.sub("XX+", " ", name).split())
         if len(rules.compact_text(fixed_query)) >= 2:
             keywords[rules.compact_text(fixed_query)] = fixed_query
+        # 优先补查真实句式，避免仅按相关作品或配乐搜索。
+        prefix, suffix = original.split("xx", 1)
+        for profile in item.profiles:
+            for example in profile.examples:
+                token = rules.compact_text(example)
+                if (len(example) <= 40 and "xx" not in token and token.startswith(prefix)
+                        and token.endswith(suffix) and 1 <= len(token) - len(prefix + suffix) <= 24):
+                    keywords.setdefault(token, example)
     for term in plan.keywords:
         query = " ".join(re.sub("XX+", " ", term, flags=re.I).split())
         token = rules.compact_text(query)
@@ -66,7 +74,7 @@ def _clean(plan: Terms, item: Discovery) -> Terms:
 
 
 def generate(items: list[Discovery]) -> dict[str, Terms]:
-    """分批扩展检索词，要求本批编号完整且不重复。
+    """优先使用已保存的背景，只为缺少背景的梗分批生成检索词。
 
     Args:
         items: 本地已发现的梗及讲解位置。
@@ -78,9 +86,21 @@ def generate(items: list[Discovery]) -> dict[str, Terms]:
         llm.ModelError: 响应结构、编号或文本不合法。
     """
     result: dict[str, Terms] = {}
+    missing: list[Discovery] = []
+    for i, item in enumerate(items, 1):
+        if not item.profiles:
+            missing.append(item)
+            continue
+        # 各讲解来源共享查询预算，先从每个来源各取一个建议。
+        keywords = list(dict.fromkeys(
+            p.keywords[j] for j in range(2) for p in item.profiles if j < len(p.keywords)
+        ))
+        variants = list(dict.fromkeys(v for p in item.profiles for v in p.variants))
+        plan = Terms(number=i, keywords=keywords[:2], variants=variants[:4])
+        result[item.meme.key] = _clean(plan, item)
     # 缩小批次，避免长列表后半段反复输出原词和空格变体。
-    for start in range(0, len(items), 10):
-        batch = items[start:start + 10]
+    for start in range(0, len(missing), 10):
+        batch = missing[start:start + 10]
         data = []
         for i, item in enumerate(batch, 1):
             title = item.mentions[0].title if item.mentions else ""

@@ -158,7 +158,8 @@ def load(connection: sqlite3.Connection, *, import_exports: bool = True) -> Sele
                 prior = merged.get(item.meme.key)
                 if prior:
                     aliases = tuple(dict.fromkeys(prior.aliases + item.aliases))
-                    item = replace(prior, aliases=aliases, mentions=prior.mentions + item.mentions)
+                    item = replace(prior, aliases=aliases, mentions=prior.mentions + item.mentions,
+                                   profiles=prior.profiles + item.profiles)
                 merged[item.meme.key] = item
         count += completed
         label = f"{completed}/{len(rows)} 条" if rows else "暂无数据"

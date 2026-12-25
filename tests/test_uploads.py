@@ -22,7 +22,7 @@ from memepulse import __main__ as cli
 from memepulse import heat, llm, storage, uploads
 from memepulse.models import Post
 from memepulse.source import SourceError
-from tests.test_discovery import make_clip
+from tests.test_discovery import PROFILE, make_clip
 
 A, B = uploads.UPLOADERS
 BV1, BV2, BV3 = "BV1JVUDzjE7t", "BV1K5UfzUEmA", "BV1LvUszKEa7"
@@ -66,19 +66,35 @@ class UploadTests(unittest.TestCase):
             jobs.execute("CREATE TABLE jobs(input, part, status, payload, updated_at)")
             jobs.execute("INSERT INTO jobs VALUES (?,1,'completed',?,1)", (BV1, job.model_dump_json()))
             jobs.commit()
-            reply = '{"memes":[{"name":"愤怒的狗","segment":2}]}'
+            reply = json.dumps({"memes": [{"name": "愤怒的狗", "segment": 2, "profile": PROFILE}]})
             with patch.object(llm, "validate_config"), patch.object(llm, "generate", return_value=reply) as model:
                 self.assertEqual(cli.main(args), 0)
                 model.assert_called_once()
                 saved = uploads.load(db)
                 self.assertEqual(saved.empty_bvids, (BV2,))
                 self.assertEqual(saved.items[0].meme.name, "愤怒的狗")
+                self.assertEqual(saved.items[0].profiles[0].model_dump(), PROFILE)
                 model.return_value = "{}"
                 self.assertEqual(cli.main(args), 1)
                 self.assertEqual(uploads.load(db), saved)
                 self.assertEqual(cli.main([*args[:-2], BV2]), 1)
             self.network.assert_not_called()
             self.assertFalse(Path("index.html").exists())
+
+    def test_merge_profiles_without_losing_legacy_mentions(self) -> None:
+        """同梗保留不同讲解来源，混入旧版记录仍可读回背景与全部出处。"""
+        with closing(cli._open_database()) as db:
+            uploads._select(db, A, [BV1, BV2, BV3])
+            for bvid in (BV1, BV2):
+                profile = {**PROFILE, "keywords": ["第一种写法" if bvid == BV1 else "第二种写法"]}
+                reply = json.dumps({"memes": [{"name": "毁灭大专", "segment": 2, "profile": profile}]})
+                with patch.object(llm, "generate", return_value=reply):
+                    uploads._save(db, A, bvid, [make_clip(bvid=bvid)], (), "api")
+            uploads._save(db, A, BV3, [make_clip(bvid=BV3)], (), "rules")
+            db.execute("UPDATE upload_cache SET discoveries=json_remove(discoveries, '$[0].profiles') WHERE bvid=?", (BV3,))
+            item, = uploads.load(db).items
+            self.assertEqual([a.bvid for a in item.mentions], [BV1, BV2, BV3])
+            self.assertEqual([p.keywords[0] for p in item.profiles], ["第一种写法", "第二种写法"])
 
     def test_collect_api_discovery_failure(self) -> None:
         """投稿发现的模型错误按 llm 记录，不能进入热度搜索或写入空结果。"""
